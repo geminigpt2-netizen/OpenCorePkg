@@ -37,7 +37,8 @@
 STATIC
 EFI_STATUS
 XhciReleaseOwnership (
-  IN  EFI_PCI_IO_PROTOCOL  *PciIo
+  IN  EFI_PCI_IO_PROTOCOL  *PciIo,
+  IN  BOOLEAN              RetainOsOwnership
   )
 {
   EFI_STATUS  Status;
@@ -81,6 +82,19 @@ XhciReleaseOwnership (
       // Do nothing if BIOS ownership is cleared.
       //
       if (!(Value & BIT16)) {
+        if (RetainOsOwnership && !(Value & BIT24)) {
+          Value |= BIT24;
+          Status = PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32,
+                                    XHC_USBCMD_OFFSET, ExtendCap, 1, &Value);
+          if (EFI_ERROR (Status)) {
+            return Status;
+          }
+          Status = PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32,
+                                   XHC_USBCMD_OFFSET, ExtendCap, 1, &Value);
+          if (!EFI_ERROR (Status) && ((Value & (BIT16 | BIT24)) != BIT24)) {
+            Status = EFI_DEVICE_ERROR;
+          }
+        }
         break;
       }
 
@@ -157,8 +171,13 @@ XhciReleaseOwnership (
         break;
       }
 
-      Value &= ~(BIT24 | BIT16);
-      PciIo->Mem.Write (
+      if (RetainOsOwnership) {
+        // Preserve upstream forced BIOS release policy, but retain OS ownership.
+        Value = (Value & ~BIT16) | BIT24;
+      } else {
+        Value &= ~(BIT24 | BIT16);
+      }
+      Status = PciIo->Mem.Write (
                    PciIo,
                    EfiPciIoWidthUint32,
                    XHC_USBCMD_OFFSET,
@@ -166,6 +185,13 @@ XhciReleaseOwnership (
                    1,
                    &Value
                    );
+      if (RetainOsOwnership && !EFI_ERROR (Status)) {
+        Status = PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32,
+                                 XHC_USBCMD_OFFSET, ExtendCap, 1, &Value);
+        if (!EFI_ERROR (Status) && ((Value & (BIT16 | BIT24)) != BIT24)) {
+          Status = EFI_DEVICE_ERROR;
+        }
+      }
 
       break;
     }
@@ -542,6 +568,8 @@ ReleaseUsbOwnership (
   UINTN                Index;
   EFI_PCI_IO_PROTOCOL  *PciIo;
   PCI_TYPE00           Pci;
+  UINTN                Segment, Bus, Device, Function;
+  BOOLEAN              RetainOsOwnership;
 
   Status = gBS->LocateHandleBuffer (
                   ByProtocol,
@@ -584,7 +612,13 @@ ReleaseUsbOwnership (
     }
 
     if (Pci.Hdr.ClassCode[0] == PCI_IF_XHCI) {
-      Result = XhciReleaseOwnership (PciIo);
+      RetainOsOwnership = FALSE;
+      if ((Pci.Hdr.VendorId == 0x1022) && (Pci.Hdr.DeviceId == 0x43FC)) {
+        Status = PciIo->GetLocation (PciIo, &Segment, &Bus, &Device, &Function);
+        RetainOsOwnership = !EFI_ERROR (Status) && (Segment == 0)
+                            && (Bus == 0x10) && (Device == 0) && (Function == 0);
+      }
+      Result = XhciReleaseOwnership (PciIo, RetainOsOwnership);
     } else if (Pci.Hdr.ClassCode[0] == PCI_IF_EHCI) {
       Result = EhciReleaseOwnership (PciIo);
     } else if (Pci.Hdr.ClassCode[0] == PCI_IF_UHCI) {
